@@ -269,6 +269,15 @@ namespace StructureThermodynamicsOverhaul.scripts
             return getThermalEmissivity(getMaterialFromPrefabName(prefabName));
         }
 
+        // faceAlignment is the dot product of the surface's outward normal and
+        // the shutter panel's local +Z direction, both expressed in world space.
+        // Only a completed, closed shutter has a steel-covered face. The glass
+        // conductivity and the opposite face's emissivity remain unchanged.
+        public static float getSurfaceThermalEmissivity(Solid material, bool closedShutter, float faceAlignment)
+        {
+            return getThermalEmissivity(closedShutter && faceAlignment > 0.5f ? Solid.Steel : material);
+        }
+
         public enum Gas
         {
             Default,

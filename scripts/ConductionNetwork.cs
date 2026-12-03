@@ -383,6 +383,40 @@ namespace StructureThermodynamicsOverhaul.scripts
         #endregion
 
         #region onStructureUpdate functions
+
+        private struct ShutterSurface
+        {
+            public UnityEngine.Vector3 forward;
+            public bool closed;
+        }
+
+        private int wallSideIndex(Structure wall)
+        {
+            int xD = (int)(wall.Position.x * 10f) - wall.LocalGrid.x;
+            int yD = (int)(wall.Position.y * 10f) - wall.LocalGrid.y;
+            int zD = (int)(wall.Position.z * 10f) - wall.LocalGrid.z;
+            return xD > 0 ? 0 : xD < 0 ? 1 : yD > 0 ? 2 : yD < 0 ? 3 : zD > 0 ? 4 : 5;
+        }
+
+        private float surfaceRadiationResistance(Structure structure, int faceIndex,
+            Dictionary<Structure, ShutterSurface> shutters)
+        {
+            float resistance = getEffectiveResistance(Link.Type.Radiation, ThermalConstants.BlockArea, 0, structure);
+            ShutterSurface shutter;
+            if (!shutters.TryGetValue(structure, out shutter))
+            {
+                return resistance;
+            }
+
+            // adjGridVectors are +/-20 in local-grid units. Divide by 20 to
+            // obtain a unit world-space normal without reading a Transform.
+            float alignment = (adjGridVectors[faceIndex].x * shutter.forward.x
+                + adjGridVectors[faceIndex].y * shutter.forward.y
+                + adjGridVectors[faceIndex].z * shutter.forward.z) / 20f;
+            float emissivity = ThermalConstants.getSurfaceThermalEmissivity(
+                ThermalConstants.Solid.Glass, shutter.closed, alignment);
+            return resistance * ThermalConstants.getThermalEmissivity(ThermalConstants.Solid.Glass) / emissivity;
+        }
         
         public void ThermalResistancesUpdate()
         {
@@ -399,16 +433,31 @@ namespace StructureThermodynamicsOverhaul.scripts
             averageRoomConduits.Clear();
             thermalChannels.Clear();
 
-            //new thread
-            Thread nodeUpdateThread = new Thread(new ThreadStart(UpdateNodes));     
+            // Snapshot shutter state/orientation before the worker builds the
+            // graph, so opposite faces cannot see different Open states during
+            // a controller operation. Rotation is the cached world rotation.
+            List<Structure> structures = GridController.AllStructuresPool.ToList();
+            var shutters = new Dictionary<Structure, ShutterSurface>();
+            foreach (Structure structure in structures)
+            {
+                ShutteredWindow shutter = structure as ShutteredWindow;
+                if (shutter != null)
+                {
+                    shutters.Add(structure, new ShutterSurface {
+                        forward = shutter.Rotation * UnityEngine.Vector3.forward,
+                        closed = !shutter.IsOpen && shutter.CurrentBuildStateIndex == shutter.BuildStates.Count - 1
+                    });
+                }
+            }
+
+            Thread nodeUpdateThread = new Thread(() => UpdateNodes(structures, shutters));
             nodeUpdateThread.Start();
         }
-        private void UpdateNodes()
+        private void UpdateNodes(List<Structure> allStructures, Dictionary<Structure, ShutterSurface> shutters)
         {
             debugTimer.Reset();
             debugTimer.Start();
 
-            List<Structure> allStructures = GridController.AllStructuresPool.ToList();
             List<Structure> GridWalls = new List<Structure>();
             foreach (Structure structure in allStructures)
             {
@@ -454,8 +503,8 @@ namespace StructureThermodynamicsOverhaul.scripts
                 Structure currentStructure = currentStructureList.First();
                 bool isStructureFrame = isFrame(currentStructure);
                 Node[] surfaceNodes = new Node[6];
-                string[] wallTypes = new string[6];
                 bool[] wallFlags = new bool[6] { false, false, false, false, false, false };
+                Structure[] walls = new Structure[6];
                 bool isWallInRoom = dictionaryGridRoom.ContainsKey(position);
 
                 //calculate resistances
@@ -463,22 +512,16 @@ namespace StructureThermodynamicsOverhaul.scripts
                     getEffectiveResistance(Link.Type.BulkConduction, ThermalConstants.WallArea, ThermalConstants.WallLength, currentStructure);
                 float rBulkSide = isStructureFrame ? getEffectiveResistance(Link.Type.BulkConduction, ThermalConstants.BlockDiagonalArea, ThermalConstants.BlockDiagonalLength, currentStructure) :
                     getEffectiveResistance(Link.Type.BulkConduction, ThermalConstants.WallDiagonalArea, ThermalConstants.WallDiagonalLength, currentStructure);
-                float rExConduction = getEffectiveResistance(Link.Type.SurfaceConduction, ThermalConstants.BlockArea, 0, currentStructure);
-                float rExRadiation = getEffectiveResistance(Link.Type.Radiation, ThermalConstants.BlockArea, 0, currentStructure); ;
 
 
                 if (!isStructureFrame)
                 {
                     foreach (Structure wall in currentStructureList)
                     {
-                        int xD = (int)(wall.Position.x * 10f) - position.x;
-                        int yD = (int)(wall.Position.y * 10f) - position.y;
-                        int zD = (int)(wall.Position.z * 10f) - position.z;
+                        int dirIdx = wallSideIndex(wall);
 
-                        int dirIdx = xD > 0 ? 0 : xD < 0 ? 1 : yD > 0 ? 2 : yD < 0 ? 3 : zD > 0 ? 4 : 5;
-
-                        wallTypes[dirIdx] = wall.PrefabName;
                         wallFlags[dirIdx] = true;
+                        walls[dirIdx] = wall;
                     }
                 }
                 //create extenral links and nodes
@@ -486,6 +529,18 @@ namespace StructureThermodynamicsOverhaul.scripts
                 {
                     Grid3 neighbor = currentStructure.LocalGrid + adjGridVectors[i];
                     int oi = oppositeSideIndex(i);
+                    // A surface belongs to the actual panel on that face, not
+                    // the first panel in a cell (which may be another material).
+                    Structure exposedStructure = isStructureFrame ? currentStructure : walls[i];
+                    int exposedFace = i;
+                    if (exposedStructure == null && structurePositions.Contains(neighbor))
+                    {
+                        exposedStructure = structureLookup[neighbor].FirstOrDefault(s => isFrame(s) || wallSideIndex(s) == oi);
+                        exposedFace = oi;
+                    }
+                    exposedStructure = exposedStructure ?? currentStructure;
+                    float rFaceConduction = getEffectiveResistance(Link.Type.SurfaceConduction, ThermalConstants.BlockArea, 0, exposedStructure);
+                    float rFaceRadiation = surfaceRadiationResistance(exposedStructure, exposedFace, shutters);
                     if (structurePositions.Contains(neighbor))
                     {
                         //internal structure
@@ -514,8 +569,8 @@ namespace StructureThermodynamicsOverhaul.scripts
                                 else if (isNeighborFrame) //if neighbor frame, but no wall; add ex node and links to neighbors surface node
                                 {
                                     Node exNode = isWallInRoom ? createNode(dictionaryGridRoom[position].RoomId) : createNode(Node.Type.Atmosphere);
-                                    Link exCondLink = new Link(Link.Type.SurfaceConduction, rExConduction, exNode, neighborNodes[oi]);
-                                    Link exRadLink = new Link(Link.Type.Radiation, rExRadiation, exNode, neighborNodes[oi]);
+                                    Link exCondLink = new Link(Link.Type.SurfaceConduction, rFaceConduction, exNode, neighborNodes[oi]);
+                                    Link exRadLink = new Link(Link.Type.Radiation, rFaceRadiation, exNode, neighborNodes[oi]);
                                     neighborNodes[oi].addLink(exCondLink);
                                     neighborNodes[oi].addLink(exRadLink);
                                     exNode.addLink(exCondLink);
@@ -526,8 +581,8 @@ namespace StructureThermodynamicsOverhaul.scripts
                                 {
                                     Node exNode = dictionaryGridRoom.ContainsKey(neighbor) ? createNode(dictionaryGridRoom[neighbor].RoomId) : createNode(Node.Type.Atmosphere);
                                     surfaceNodes[i] = createNode(Node.Type.ExternalSurface);
-                                    Link exCondLink = new Link(Link.Type.SurfaceConduction, rExConduction, exNode, surfaceNodes[i]);
-                                    Link exRadLink = new Link(Link.Type.Radiation, rExRadiation, exNode, surfaceNodes[i]);
+                                    Link exCondLink = new Link(Link.Type.SurfaceConduction, rFaceConduction, exNode, surfaceNodes[i]);
+                                    Link exRadLink = new Link(Link.Type.Radiation, rFaceRadiation, exNode, surfaceNodes[i]);
                                     surfaceNodes[i].addLink(exCondLink);
                                     surfaceNodes[i].addLink(exRadLink);
                                     exNode.addLink(exCondLink);
@@ -544,8 +599,8 @@ namespace StructureThermodynamicsOverhaul.scripts
                                     else
                                     {
                                         Node exNode = isWallInRoom ? createNode(dictionaryGridRoom[position].RoomId) : createNode(Node.Type.Atmosphere);
-                                        Link exCondLink = new Link(Link.Type.SurfaceConduction, rExConduction, exNode, neighborNodes[oi]);
-                                        Link exRadLink = new Link(Link.Type.Radiation, rExRadiation, exNode, neighborNodes[oi]);
+                                        Link exCondLink = new Link(Link.Type.SurfaceConduction, rFaceConduction, exNode, neighborNodes[oi]);
+                                        Link exRadLink = new Link(Link.Type.Radiation, rFaceRadiation, exNode, neighborNodes[oi]);
                                         neighborNodes[oi].addLink(exCondLink);
                                         neighborNodes[oi].addLink(exRadLink);
                                         exNode.addLink(exCondLink);
@@ -586,8 +641,8 @@ namespace StructureThermodynamicsOverhaul.scripts
                                     {
                                         surfaceNodes[i] = createNode(Node.Type.ExternalSurface);
                                         Node exNode = isWallInRoom ? createNode(dictionaryGridRoom[position].RoomId) : createNode(Node.Type.Atmosphere);
-                                        Link exCondLink = new Link(Link.Type.SurfaceConduction, rExConduction, exNode, surfaceNodes[i]);
-                                        Link exRadLink = new Link(Link.Type.Radiation, rExRadiation, exNode, surfaceNodes[i]);
+                                        Link exCondLink = new Link(Link.Type.SurfaceConduction, rFaceConduction, exNode, surfaceNodes[i]);
+                                        Link exRadLink = new Link(Link.Type.Radiation, rFaceRadiation, exNode, surfaceNodes[i]);
                                         surfaceNodes[i].addLink(exCondLink);
                                         surfaceNodes[i].addLink(exRadLink);
                                         exNode.addLink(exCondLink);
@@ -615,8 +670,8 @@ namespace StructureThermodynamicsOverhaul.scripts
                         {
                             Node roomNode = createNode(dictionaryGridRoom[neighbor].RoomId);
                             Node surfaceNode = createNode(Node.Type.ExternalSurface);
-                            Link exCondlink = new Link(Link.Type.SurfaceConduction, rExConduction, roomNode, surfaceNode);
-                            Link exRadlink = new Link(Link.Type.Radiation, rExRadiation, roomNode, surfaceNode);
+                            Link exCondlink = new Link(Link.Type.SurfaceConduction, rFaceConduction, roomNode, surfaceNode);
+                            Link exRadlink = new Link(Link.Type.Radiation, rFaceRadiation, roomNode, surfaceNode);
                             roomNode.addLink(exCondlink);
                             roomNode.addLink(exRadlink);
                             surfaceNode.addLink(exCondlink);
@@ -635,8 +690,8 @@ namespace StructureThermodynamicsOverhaul.scripts
                         {
                             Node atmoNode = createNode(Node.Type.Atmosphere);
                             Node surfaceNode = createNode(Node.Type.ExternalSurface);
-                            Link exCondlink = new Link(Link.Type.SurfaceConduction, rExConduction, atmoNode, surfaceNode);
-                            Link exRadlink = new Link(Link.Type.Radiation, rExRadiation, atmoNode, surfaceNode);
+                            Link exCondlink = new Link(Link.Type.SurfaceConduction, rFaceConduction, atmoNode, surfaceNode);
+                            Link exRadlink = new Link(Link.Type.Radiation, rFaceRadiation, atmoNode, surfaceNode);
                             atmoNode.addLink(exCondlink);
                             surfaceNode.addLink(exCondlink);
                             atmoNode.addLink(exRadlink);
@@ -703,14 +758,18 @@ namespace StructureThermodynamicsOverhaul.scripts
                 {
                     if (wallFlags[i])
                     {
+                        Structure wall = walls[i];
+                        float rWallBulk = getEffectiveResistance(Link.Type.BulkConduction, ThermalConstants.WallArea, ThermalConstants.WallLength, wall);
+                        float rWallConduction = getEffectiveResistance(Link.Type.SurfaceConduction, ThermalConstants.BlockArea, 0, wall);
+                        float rWallRadiation = surfaceRadiationResistance(wall, oppositeSideIndex(i), shutters);
                         Node internalConductionNode = createNode(Node.Type.ExternalSurface);
-                        Link internalConductionLink = new Link(Link.Type.BulkConduction, rBulkAcross, internalConductionNode, surfaceNodes[i]);
+                        Link internalConductionLink = new Link(Link.Type.BulkConduction, rWallBulk, internalConductionNode, surfaceNodes[i]);
                         internalConductionNode.addLink(internalConductionLink);
                         surfaceNodes[i].addLink(internalConductionLink);
 
                         Node exNode = isWallInRoom ? createNode(dictionaryGridRoom[position].RoomId) : createNode(Node.Type.Atmosphere);
-                        Link exCondLink = new Link(Link.Type.SurfaceConduction, rExConduction, exNode, internalConductionNode);
-                        Link exRadLink = new Link(Link.Type.Radiation, rExRadiation, exNode, internalConductionNode);
+                        Link exCondLink = new Link(Link.Type.SurfaceConduction, rWallConduction, exNode, internalConductionNode);
+                        Link exRadLink = new Link(Link.Type.Radiation, rWallRadiation, exNode, internalConductionNode);
                         internalConductionNode.addLink(exCondLink);
                         exNode.addLink(exCondLink);
                         internalConductionNode.addLink(exRadLink);
